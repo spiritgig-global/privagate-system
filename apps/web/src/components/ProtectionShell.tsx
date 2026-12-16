@@ -73,6 +73,7 @@ function maskExtractedText(text: string) {
 type SensitiveTextMatch = { start: number; end: number; category: string; value: string; replacement: string };
 type PdfTextRegion = { start: number; end: number; page: number; x: number; y: number; width: number; height: number; pageWidth: number; pageHeight: number };
 type SensitiveTraceBox = { matchIndex: number; page: number; x: number; y: number; width: number; height: number; sourceWidth: number; sourceHeight: number };
+type ResultFilter = "Original" | "Grayscale" | "High contrast" | "Invert" | "Warm" | "Cool";
 
 function ProcessingTextPreview({
   text,
@@ -388,6 +389,126 @@ async function preparePngForOcr(
     await yieldToBrowser();
   }
   return canvas.toDataURL("image/png");
+}
+
+function createTextReportPdf(lines: string[]) {
+  const encoder = new TextEncoder();
+  const safeLines = lines.map((line) => line.normalize("NFKD").replace(/[^\x20-\x7E]/g, "?").replace(/[\\()]/g, "\\$&"));
+  const pages: string[][] = [];
+  for (let index = 0; index < safeLines.length; index += 48) pages.push(safeLines.slice(index, index + 48));
+  const objects: string[] = ["", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  const pageIds: number[] = [];
+  pages.forEach((pageLines, pageIndex) => {
+    const pageId = 4 + pageIndex * 2;
+    const contentId = pageId + 1;
+    pageIds.push(pageId);
+    objects[pageId - 1] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>`;
+    const textOps = ["BT", "/F1 10 Tf", "50 750 Td", "14 TL", ...pageLines.map((line) => `(${line}) Tj T*`), "ET"].join("\n");
+    objects[contentId - 1] = `<< /Length ${encoder.encode(textOps).length} >>\nstream\n${textOps}\nendstream`;
+  });
+  objects[0] = "<< /Type /Catalog /Pages 2 0 R >>";
+  objects[1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>`;
+  let pdf = "%PDF-1.4\n";
+  const offsets = [0];
+  objects.forEach((object, index) => {
+    offsets.push(encoder.encode(pdf).length);
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  });
+  const xrefOffset = encoder.encode(pdf).length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  offsets.slice(1).forEach((offset) => { pdf += `${String(offset).padStart(10, "0")} 00000 n \n`; });
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+  return new Blob([encoder.encode(pdf)], { type: "application/pdf" });
+}
+
+function createImagePdf(jpegData: Uint8Array, imageWidth: number, imageHeight: number, pageWidth: number, pageHeight: number) {
+  const encoder = new TextEncoder();
+  const header = encoder.encode("%PDF-1.4\n");
+  const objects: Array<Uint8Array<ArrayBuffer>> = [];
+  const asciiObject = (id: number, body: string): Uint8Array<ArrayBuffer> => encoder.encode(`${id} 0 obj\n${body}\nendobj\n`);
+  objects.push(asciiObject(1, "<< /Type /Catalog /Pages 2 0 R >>"));
+  objects.push(asciiObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"));
+  objects.push(asciiObject(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>`));
+  const content = `q ${pageWidth} 0 0 ${pageHeight} 0 0 cm /Im0 Do Q`;
+  objects.push(asciiObject(4, `<< /Length ${encoder.encode(content).length} >>\nstream\n${content}\nendstream`));
+  const imageHeader = encoder.encode(`5 0 obj\n<< /Type /XObject /Subtype /Image /Width ${imageWidth} /Height ${imageHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegData.length} >>\nstream\n`);
+  const imageFooter = encoder.encode("\nendstream\nendobj\n");
+  const jpegBytes: Uint8Array<ArrayBuffer> = new Uint8Array(jpegData);
+  const chunks: Array<Uint8Array<ArrayBuffer>> = [header];
+  const offsets = [0];
+  let length = header.length;
+  for (const object of objects) {
+    offsets.push(length);
+    chunks.push(object);
+    length += object.length;
+  }
+  offsets.push(length);
+  chunks.push(imageHeader, jpegBytes, imageFooter);
+  length += imageHeader.length + jpegBytes.length + imageFooter.length;
+  const xrefOffset = length;
+  let xref = `xref\n0 6\n0000000000 65535 f \n`;
+  offsets.slice(1).forEach((offset) => { xref += `${String(offset).padStart(10, "0")} 00000 n \n`; });
+  xref += `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`;
+  chunks.push(encoder.encode(xref));
+  return new Blob(chunks, { type: "application/pdf" });
+}
+
+async function renderResultCanvas(sourceUrl: string, resizePercent: number, qualityScale: number, filter: ResultFilter, rotation = 0) {
+  const image = new Image();
+  image.src = sourceUrl;
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error("Result image could not be loaded"));
+  });
+  const requestedScale = (resizePercent / 100) * qualityScale;
+  const angle = ((rotation % 360) + 360) % 360;
+  const perpendicular = angle === 90 || angle === 270;
+  const orientedWidth = perpendicular ? image.naturalHeight : image.naturalWidth;
+  const orientedHeight = perpendicular ? image.naturalWidth : image.naturalHeight;
+  const safeScale = Math.min(requestedScale, 6000 / Math.max(orientedWidth, orientedHeight));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(orientedWidth * safeScale));
+  canvas.height = Math.max(1, Math.round(orientedHeight * safeScale));
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context) throw new Error("Canvas is unavailable");
+  context.fillStyle = "#fff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.translate(canvas.width / 2, canvas.height / 2);
+  context.rotate((angle * Math.PI) / 180);
+  context.drawImage(image, -image.naturalWidth * safeScale / 2, -image.naturalHeight * safeScale / 2, image.naturalWidth * safeScale, image.naturalHeight * safeScale);
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  if (filter === "Original") return canvas;
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+  const { data } = pixels;
+  for (let offset = 0; offset < data.length; offset += 4) {
+    let red = data[offset];
+    let green = data[offset + 1];
+    let blue = data[offset + 2];
+    if (filter === "Grayscale") {
+      red = green = blue = 0.299 * red + 0.587 * green + 0.114 * blue;
+    } else if (filter === "High contrast") {
+      red = (red - 128) * 1.5 + 128;
+      green = (green - 128) * 1.5 + 128;
+      blue = (blue - 128) * 1.5 + 128;
+    } else if (filter === "Invert") {
+      red = 255 - red;
+      green = 255 - green;
+      blue = 255 - blue;
+    } else if (filter === "Warm") {
+      red *= 1.08;
+      green *= 1.02;
+      blue *= 0.88;
+    } else if (filter === "Cool") {
+      red *= 0.88;
+      green *= 1.02;
+      blue *= 1.08;
+    }
+    data[offset] = Math.max(0, Math.min(255, red));
+    data[offset + 1] = Math.max(0, Math.min(255, green));
+    data[offset + 2] = Math.max(0, Math.min(255, blue));
+  }
+  context.putImageData(pixels, 0, 0);
+  return canvas;
 }
 
 export function ProtectionShell({ onLogout }: { onLogout?: () => void } = {}) {
@@ -925,12 +1046,15 @@ function DocumentStudio({ setActive }: { setActive: (value: string) => void }) {
   const [resultUrl, setResultUrl] = useState("");
   const [resultZoom, setResultZoom] = useState(100);
   const [resultRotation, setResultRotation] = useState(0);
+  const [resultResize, setResultResize] = useState(100);
+  const [resultFilter, setResultFilter] = useState<ResultFilter>("Original");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const outputCanvasRef = useRef<HTMLCanvasElement>(null);
   const processingCanvasRef = useRef<HTMLCanvasElement>(null);
   const availableExportFormats = sourceText.trim()
     ? ["TXT", "CSV", "JSON", "Markdown", "HTML", "SVG", "PNG", "JPEG", "WebP"]
     : normalizedPngs.length > 0 ? ["PNG", "JPEG", "WebP"] : ["TXT", "CSV", "JSON", "Markdown", "HTML", "SVG", "PNG", "JPEG", "WebP"];
+  const resultCssFilter = resultFilter === "Grayscale" ? "grayscale(1)" : resultFilter === "High contrast" ? "contrast(1.5)" : resultFilter === "Invert" ? "invert(1)" : resultFilter === "Warm" ? "sepia(.3) saturate(1.2)" : resultFilter === "Cool" ? "hue-rotate(165deg) saturate(.85)" : "none";
 
   const selectFile = async (file?: File) => {
     if (!file) return;
@@ -1330,18 +1454,7 @@ function DocumentStudio({ setActive }: { setActive: (value: string) => void }) {
         const selectedQuality = qualityOptions[exportQuality as keyof typeof qualityOptions];
         filename = `${baseName}-masked-${exportQuality.toLowerCase()}.${extension}`;
         try {
-          const image = new Image();
-          image.src = resultUrl;
-          await new Promise<void>((resolve, reject) => {
-            image.onload = () => resolve();
-            image.onerror = () => reject(new Error("Could not render final preview"));
-          });
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.round(image.naturalWidth * selectedQuality.scale);
-          canvas.height = Math.round(image.naturalHeight * selectedQuality.scale);
-          const context = canvas.getContext("2d");
-          if (!context) throw new Error("Canvas is unavailable");
-          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+          const canvas = await renderResultCanvas(resultUrl, resultResize, selectedQuality.scale, resultFilter, resultRotation);
           blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error(`Could not encode ${outputFormat}`)), mimeType, selectedQuality.quality));
         } catch {
           setUploadMessage(`${outputFormat} export failed in this browser. Choose SVG or a text format instead.`);
@@ -1355,6 +1468,64 @@ function DocumentStudio({ setActive }: { setActive: (value: string) => void }) {
     const link = document.createElement("a");
     link.download = filename;
     link.href = URL.createObjectURL(blob);
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+
+  const downloadResultPdf = async () => {
+    if (!resultUrl) return;
+    const qualityOptions = { Economy: { scale: 1, quality: 0.6 }, Standard: { scale: 1.5, quality: 0.82 }, High: { scale: 2, quality: 0.95 } } as const;
+    const selectedQuality = qualityOptions[exportQuality as keyof typeof qualityOptions];
+    try {
+      const canvas = await renderResultCanvas(resultUrl, resultResize, selectedQuality.scale, resultFilter, resultRotation);
+      const jpeg = await new Promise<Blob>((resolve, reject) => canvas.toBlob((value) => value ? resolve(value) : reject(new Error("JPEG conversion failed")), "image/jpeg", selectedQuality.quality));
+      const pageScale = Math.min(612 / canvas.width, 792 / canvas.height);
+      const pageWidth = Math.max(1, Math.round(canvas.width * pageScale));
+      const pageHeight = Math.max(1, Math.round(canvas.height * pageScale));
+      const pdf = createImagePdf(new Uint8Array(await jpeg.arrayBuffer()), canvas.width, canvas.height, pageWidth, pageHeight);
+      const link = document.createElement("a");
+      link.download = `${sourceFile.replace(/\.[^.]+$/, "") || "document"}-processed.pdf`;
+      link.href = URL.createObjectURL(pdf);
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    } catch {
+      setUploadMessage("The processed PDF could not be generated in this browser.");
+    }
+  };
+
+  const downloadReportPdf = () => {
+    const counts = processingMatches.reduce<Record<string, number>>((result, match) => {
+      result[match.category] = (result[match.category] ?? 0) + 1;
+      return result;
+    }, {});
+    const reportLines = [
+      "PRIVAGATE LOCAL PROCESSING REPORT",
+      "",
+      `Source file: ${sourceFile || "Local document"}`,
+      `Generated: ${new Date().toLocaleString()}`,
+      `Output image: ${resultUrl ? "Available" : "Not available"}`,
+      `Selected export format: ${outputFormat}`,
+      `Detected text matches: ${processingMatches.length}`,
+      `Sensitive areas traced on first page: ${new Set(sensitiveTraceBoxes.filter((box) => box.page === 0).map((box) => box.matchIndex)).size}`,
+      `Resize: ${resultResize}%`,
+      `Filter: ${resultFilter}`,
+      `Export quality: ${exportQuality}`,
+      "",
+      "MATCH COUNTS BY CATEGORY",
+      ...Object.entries(counts).map(([category, count]) => `${category}: ${count}`),
+      ...(Object.keys(counts).length === 0 ? ["No text patterns were detected."] : []),
+      "",
+      "PROCESSING NOTES",
+      "Input pages are normalized to PNG in this browser.",
+      "Light pixels are mapped to black and dark pixels to white using a threshold of 128.",
+      "Pattern matching may miss sensitive content; review the processed output.",
+      "Image-only files are not OCR-scanned in this static demo.",
+      "No original sensitive values are included in this report.",
+    ];
+    const report = createTextReportPdf(reportLines);
+    const link = document.createElement("a");
+    link.download = `${sourceFile.replace(/\.[^.]+$/, "") || "document"}-processing-report.pdf`;
+    link.href = URL.createObjectURL(report);
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   };
@@ -1633,8 +1804,13 @@ function DocumentStudio({ setActive }: { setActive: (value: string) => void }) {
             <div className="result-workspace">
               <aside className="result-side-panel">
                 <div><span>Output</span><strong>{outputFormat}</strong></div>
-                <div><span>Download format</span><strong>{outputFormat}</strong></div>
+                <label className="result-side-control"><span>Resize output</span><select value={resultResize} onChange={(event) => setResultResize(Number(event.target.value))}><option value={50}>50%</option><option value={75}>75%</option><option value={100}>100%</option><option value={125}>125%</option><option value={150}>150%</option><option value={200}>200%</option></select></label>
+                <label className="result-side-control"><span>Image filter</span><select value={resultFilter} onChange={(event) => setResultFilter(event.target.value as ResultFilter)}>{["Original", "Grayscale", "High contrast", "Invert", "Warm", "Cool"].map((filter) => <option key={filter}>{filter}</option>)}</select></label>
                 <div><span>Processing</span><strong>Completed locally</strong></div>
+                <div className="result-pdf-actions">
+                  <button type="button" onClick={() => void downloadResultPdf()}><Download size={14} /> Processed image PDF</button>
+                  <button type="button" onClick={downloadReportPdf}><FileText size={14} /> Result report PDF</button>
+                </div>
                 <button type="button" onClick={refreshResult}><RefreshCw size={15} /> Reprocess</button>
               </aside>
               <div className="result-canvas">
@@ -1644,7 +1820,7 @@ function DocumentStudio({ setActive }: { setActive: (value: string) => void }) {
                     <figcaption>Initial PNG</figcaption>
                   </figure>
                   <figure>
-                    {resultUrl && <img src={resultUrl} alt="Final output after pixel preparation and replacement" style={{ transform: `rotate(${resultRotation}deg) scale(${resultZoom / 100})` }} />}
+                    {resultUrl && <img src={resultUrl} alt="Final output after pixel preparation and replacement" style={{ transform: `rotate(${resultRotation}deg) scale(${(resultZoom * resultResize) / 10000})`, filter: resultCssFilter }} />}
                     <figcaption>Final processed image</figcaption>
                   </figure>
                 </div>

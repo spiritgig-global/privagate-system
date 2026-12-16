@@ -1,0 +1,24 @@
+PRIVAGATE C4 Static Release
+
+Included
+- Pasted text scanning
+- Synthetic Algerian, French, and Arabic-labelled data samples
+- Personal, financial, Algerian identifier, address, date, card, and organization detection
+- Consistent in-document placeholders
+- In-memory original-to-placeholder mapping
+- Before/after preview
+- Local TXT, DOCX, PDF, JPG, and PNG input handling
+- Local PDF.js and DOCX extraction
+- Static image/OCR preview simulation
+- Protected text export
+- Precision, recall, false-positive, false-negative, utility-retention, processing-time, and leakage metrics
+- Static original-blocked/protected-allowed destination test
+- Local SHA-256 protection certificate and re-verification
+- Advanced tables with search, filters, sorting, pagination, selection, bulk export, bulk delete, and detail dialogs
+
+Static limitations
+- PDF text extraction depends on text embedded in the PDF.
+- OCR is a clearly labelled static simulation.
+- PDF/DOCX/real browser processing is local and does not use a backend.
+- Destination enforcement is a static policy demonstration, not a real browser extension or network gateway.
+- Mapping values are held only in React memory and are not persisted or included in logs/reports.
